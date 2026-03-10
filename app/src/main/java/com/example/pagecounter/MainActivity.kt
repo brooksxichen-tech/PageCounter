@@ -1,6 +1,7 @@
 package com.example.pagecounter
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -87,6 +88,9 @@ import androidx.exifinterface.media.ExifInterface
 private const val TAG = "PageCounter"
 private const val VIEWFINDER_RATIO = 2.5f
 private const val MAX_PROCESSING_DIM = 1920
+private const val DEBUG_PREFS = "pagecounter_debug"
+private const val DEBUG_TRACE_KEY = "trace"
+private const val DEBUG_FATAL_KEY = "fatal"
 
 /** 错误码，便于用户反馈与日志排查 */
 object CaptureError {
@@ -109,10 +113,53 @@ object CaptureError {
     }
 }
 
+private fun debugPrefs(context: Context) =
+    context.getSharedPreferences(DEBUG_PREFS, Context.MODE_PRIVATE)
+
+private fun appendDebugTrace(context: Context, line: String) {
+    val prefs = debugPrefs(context)
+    val current = prefs.getString(DEBUG_TRACE_KEY, "").orEmpty()
+    val next = (current + line + "\n").takeLast(4000)
+    prefs.edit().putString(DEBUG_TRACE_KEY, next).apply()
+    Log.d(TAG, "DBG_UI $line")
+}
+
+private fun setFatalDebugTrace(context: Context, line: String) {
+    debugPrefs(context).edit().putString(DEBUG_FATAL_KEY, line).apply()
+    Log.e(TAG, "DBG_FATAL_UI $line")
+}
+
+private fun clearDebugTrace(context: Context) {
+    debugPrefs(context).edit().remove(DEBUG_TRACE_KEY).remove(DEBUG_FATAL_KEY).apply()
+}
+
+private fun readDebugTrace(context: Context): String {
+    val prefs = debugPrefs(context)
+    val fatal = prefs.getString(DEBUG_FATAL_KEY, "").orEmpty()
+    val trace = prefs.getString(DEBUG_TRACE_KEY, "").orEmpty()
+    return listOf(fatal, trace).filter { it.isNotBlank() }.joinToString("\n")
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+
+        val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            // #region agent log
+            setFatalDebugTrace(
+                this,
+                "fatal thread=${thread.name} type=${throwable::class.java.simpleName} message=${throwable.message}"
+            )
+            Log.e(
+                TAG,
+                "DBG_FATAL thread=${thread.name} throwable=${throwable::class.java.name} message=${throwable.message}",
+                throwable
+            )
+            // #endregion
+            previousHandler?.uncaughtException(thread, throwable)
+        }
 
         if (!OpenCVLoader.initDebug()) {
             Log.e(TAG, "OpenCV initialization failed")
@@ -156,6 +203,7 @@ fun MainScreen() {
     var pageCount by remember { mutableIntStateOf(0) }
     var isProcessing by remember { mutableStateOf(false) }
     var lastError by remember { mutableStateOf<String?>(null) }
+    var debugTrace by remember { mutableStateOf(readDebugTrace(context)) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val scope = rememberCoroutineScope()
@@ -223,10 +271,23 @@ fun MainScreen() {
                 val cap = imageCapture ?: return@Button
                 isProcessing = true
                 lastError = null
+                clearDebugTrace(context)
+                debugTrace = ""
                 val params = ProcessingParams(mode, sensitivity, cannyLow, cannyHigh)
+                // #region agent log
+                appendDebugTrace(
+                    context,
+                    "capture_requested mode=${mode.name} sensitivity=$sensitivity cannyLow=$cannyLow cannyHigh=$cannyHigh"
+                )
+                Log.d(
+                    TAG,
+                    "DBG stage=capture_requested mode=${mode.name} sensitivity=$sensitivity cannyLow=$cannyLow cannyHigh=$cannyHigh"
+                )
+                // #endregion
                 captureAndCount(context, cap, executor, params, scope) { count, errorCode ->
                     pageCount = count
                     lastError = errorCode?.let { CaptureError.message(it) }
+                    debugTrace = readDebugTrace(context)
                     isProcessing = false
                 }
             },
@@ -258,6 +319,16 @@ fun MainScreen() {
                 text = lastError!!,
                 color = CursorError,
                 fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (debugTrace.isNotBlank()) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = debugTrace,
+                color = CursorTextDim,
+                fontSize = 11.sp,
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -478,6 +549,10 @@ private fun captureAndCount(
 ) {
     val photoFile = File(context.cacheDir, "pagecounter_capture_${System.currentTimeMillis()}.jpg")
     val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
+    // #region agent log
+    appendDebugTrace(context, "take_picture_started file=${photoFile.name}")
+    Log.d(TAG, "DBG stage=take_picture_started file=${photoFile.name}")
+    // #endregion
 
     imageCapture.takePicture(
         outputOptions,
@@ -486,18 +561,56 @@ private fun captureAndCount(
             override fun onImageSaved(output: ImageCapture.OutputFileResults) {
                 var errorCode: String? = null
                 val count = try {
+                    // #region agent log
+                    appendDebugTrace(
+                        context,
+                        "image_saved exists=${photoFile.exists()} size=${photoFile.length()}"
+                    )
+                    Log.d(
+                        TAG,
+                        "DBG stage=image_saved exists=${photoFile.exists()} size=${photoFile.length()}"
+                    )
+                    // #endregion
                     if (!OpenCVLoader.initDebug()) {
                         errorCode = CaptureError.OPENCV
+                        appendDebugTrace(context, "opencv_init_failed")
                         Log.e(TAG, "OpenCV not loaded")
+                        // #region agent log
+                        Log.e(TAG, "DBG stage=opencv_init_failed")
+                        // #endregion
                         0
                     } else {
                         val bitmap = decodeCapturedFile(photoFile)
                         if (bitmap == null) {
                             errorCode = CaptureError.DECODE
+                            appendDebugTrace(context, "decode_returned_null size=${photoFile.length()}")
+                            // #region agent log
+                            Log.e(TAG, "DBG stage=decode_returned_null size=${photoFile.length()}")
+                            // #endregion
                             0
                         } else {
                             val cropped = cropToViewfinder(bitmap, VIEWFINDER_RATIO)
-                            PageCounterProcessor.countPages(cropped, params)
+                            try {
+                                // #region agent log
+                                appendDebugTrace(
+                                    context,
+                                    "bitmap_ready bitmap=${bitmap.width}x${bitmap.height} cropped=${cropped.width}x${cropped.height} mode=${params.mode.name}"
+                                )
+                                Log.d(
+                                    TAG,
+                                    "DBG stage=bitmap_ready bitmap=${bitmap.width}x${bitmap.height} cropped=${cropped.width}x${cropped.height} mode=${params.mode.name}"
+                                )
+                                // #endregion
+                                val result = PageCounterProcessor.countPages(cropped, params)
+                                // #region agent log
+                                appendDebugTrace(context, "processing_completed count=$result")
+                                Log.d(TAG, "DBG stage=processing_completed count=$result")
+                                // #endregion
+                                result
+                            } finally {
+                                if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
+                                if (!bitmap.isRecycled) bitmap.recycle()
+                            }
                         }
                     }
                 } catch (t: Throwable) {
@@ -507,6 +620,17 @@ private fun captureAndCount(
                         is UnsatisfiedLinkError -> CaptureError.OPENCV
                         else -> CaptureError.PROCESS
                     }
+                    // #region agent log
+                    appendDebugTrace(
+                        context,
+                        "processing_throwable type=${t::class.java.simpleName} message=${t.message}"
+                    )
+                    Log.e(
+                        TAG,
+                        "DBG stage=processing_throwable throwable=${t::class.java.name} message=${t.message}",
+                        t
+                    )
+                    // #endregion
                     0
                 } finally {
                     try { if (photoFile.exists()) photoFile.delete() } catch (_: Throwable) {}
@@ -517,6 +641,17 @@ private fun captureAndCount(
             override fun onError(exc: ImageCaptureException) {
                 Log.e(TAG, "Capture failed: ${exc.message}", exc)
                 try { if (photoFile.exists()) photoFile.delete() } catch (_: Throwable) {}
+                // #region agent log
+                appendDebugTrace(
+                    context,
+                    "capture_error code=${exc.imageCaptureError} message=${exc.message}"
+                )
+                Log.e(
+                    TAG,
+                    "DBG stage=capture_error code=${exc.imageCaptureError} message=${exc.message}",
+                    exc
+                )
+                // #endregion
                 scope.launch(Dispatchers.Main) { onResult(0, CaptureError.CAPTURE) }
             }
         }
@@ -535,7 +670,10 @@ private fun decodeCapturedFile(file: File): Bitmap? {
             || probe.outHeight / sample > MAX_PROCESSING_DIM
         ) sample *= 2
 
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
         val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
 
         val exif = ExifInterface(file.absolutePath)

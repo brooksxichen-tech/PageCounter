@@ -35,37 +35,41 @@ object PageCounterProcessor {
 
     private fun countByHoughLines(bitmap: Bitmap, params: ProcessingParams): Int {
         val src = Mat()
-        Utils.bitmapToMat(bitmap, src)
-
         val gray = Mat()
-        Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGBA2GRAY)
-        Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
-
         val edges = Mat()
-        Imgproc.Canny(gray, edges, params.cannyLow.toDouble(), params.cannyHigh.toDouble())
-
         val lines = Mat()
-        val voteThreshold = (80 - 60 * params.sensitivity).roundToInt().coerceAtLeast(10)
-        val minLength = (gray.cols() * 0.05).coerceAtLeast(30.0)
-        val maxGap = (gray.cols() * 0.02).coerceAtLeast(10.0)
-        Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 180, voteThreshold, minLength, maxGap)
+        return try {
+            Utils.bitmapToMat(bitmap, src)
 
-        val yCoords = mutableListOf<Double>()
-        for (i in 0 until lines.rows()) {
-            val v = lines.get(i, 0)
-            val angle = abs(Math.atan2(v[3] - v[1], v[2] - v[0]) * 180.0 / Math.PI)
-            if (angle < 15.0 || angle > 165.0) {
-                yCoords.add((v[1] + v[3]) / 2.0)
+            Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGBA2GRAY)
+            Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
+
+            Imgproc.Canny(gray, edges, params.cannyLow.toDouble(), params.cannyHigh.toDouble())
+
+            val voteThreshold = (80 - 60 * params.sensitivity).roundToInt().coerceAtLeast(10)
+            val minLength = (gray.cols() * 0.05).coerceAtLeast(30.0)
+            val maxGap = (gray.cols() * 0.02).coerceAtLeast(10.0)
+            Imgproc.HoughLinesP(edges, lines, 1.0, Math.PI / 180, voteThreshold, minLength, maxGap)
+
+            val yCoords = mutableListOf<Double>()
+            for (i in 0 until lines.rows()) {
+                val v = lines.get(i, 0)
+                val angle = abs(Math.atan2(v[3] - v[1], v[2] - v[0]) * 180.0 / Math.PI)
+                if (angle < 15.0 || angle > 165.0) {
+                    yCoords.add((v[1] + v[3]) / 2.0)
+                }
             }
+            yCoords.sort()
+
+            val basePx = gray.rows() * 0.003
+            val clusterPx = (basePx * (2.0 - params.sensitivity)).coerceAtLeast(2.0)
+            clusterCoordinates(yCoords, clusterPx)
+        } finally {
+            src.release()
+            gray.release()
+            edges.release()
+            lines.release()
         }
-        yCoords.sort()
-
-        val basePx = gray.rows() * 0.003
-        val clusterPx = (basePx * (2.0 - params.sensitivity)).coerceAtLeast(2.0)
-        val count = clusterCoordinates(yCoords, clusterPx)
-
-        src.release(); gray.release(); edges.release(); lines.release()
-        return count
     }
 
     // ── Mode 2: Fanned paper → Sobel-Y projection + peak counting ───────────
@@ -77,35 +81,41 @@ object PageCounterProcessor {
 
     private fun countByProfile(bitmap: Bitmap, params: ProcessingParams): Int {
         val src = Mat()
-        Utils.bitmapToMat(bitmap, src)
-
         val gray = Mat()
-        Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGBA2GRAY)
-        Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
-
         val sobelY = Mat()
-        Imgproc.Sobel(gray, sobelY, CvType.CV_64F, 0, 1)
-        Core.convertScaleAbs(sobelY, sobelY)
-
         val rowAvg = Mat()
-        Core.reduce(sobelY, rowAvg, 1, Core.REDUCE_AVG, CvType.CV_64F)
+        return try {
+            Utils.bitmapToMat(bitmap, src)
 
-        val profile = DoubleArray(rowAvg.rows()) { rowAvg.get(it, 0)[0] }
+            Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGBA2GRAY)
+            Imgproc.GaussianBlur(gray, gray, Size(5.0, 5.0), 0.0)
 
-        val sigma = 1.5 + 1.5 * (1.0 - params.sensitivity)
-        val smoothed = gaussianSmooth1D(profile, sigma)
+            Imgproc.Sobel(gray, sobelY, CvType.CV_64F, 0, 1)
+            Core.convertScaleAbs(sobelY, sobelY)
 
-        val sorted = smoothed.copyOf().apply { sort() }
-        val pctIndex = (sorted.size * (0.5 + 0.4 * (1.0 - params.sensitivity)))
-            .toInt().coerceIn(0, sorted.size - 1)
-        val threshold = sorted[pctIndex]
+            Core.reduce(sobelY, rowAvg, 1, Core.REDUCE_AVG, CvType.CV_64F)
 
-        val baseDist = gray.rows() * 0.003
-        val minDist = (baseDist * (2.0 - params.sensitivity)).roundToInt().coerceAtLeast(3)
-        val count = countPeaks(smoothed, threshold, minDist)
+            val profile = DoubleArray(rowAvg.rows()) { rowAvg.get(it, 0)[0] }
+            if (profile.isEmpty()) return 0
 
-        src.release(); gray.release(); sobelY.release(); rowAvg.release()
-        return count
+            val sigma = 1.5 + 1.5 * (1.0 - params.sensitivity)
+            val smoothed = gaussianSmooth1D(profile, sigma)
+            if (smoothed.isEmpty()) return 0
+
+            val sorted = smoothed.copyOf().apply { sort() }
+            val pctIndex = (sorted.size * (0.5 + 0.4 * (1.0 - params.sensitivity)))
+                .toInt().coerceIn(0, sorted.size - 1)
+            val threshold = sorted[pctIndex]
+
+            val baseDist = gray.rows() * 0.003
+            val minDist = (baseDist * (2.0 - params.sensitivity)).roundToInt().coerceAtLeast(3)
+            countPeaks(smoothed, threshold, minDist)
+        } finally {
+            src.release()
+            gray.release()
+            sobelY.release()
+            rowAvg.release()
+        }
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────
