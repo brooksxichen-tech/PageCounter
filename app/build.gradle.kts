@@ -75,4 +75,7 @@ dependencies {
 
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    // EXIF for rotation from saved JPEG
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 }

@@ -13,9 +13,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringRequest
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
@@ -71,6 +71,7 @@ import com.example.pagecounter.ui.theme.CursorAccent
 import com.example.pagecounter.ui.theme.CursorAccentDim
 import com.example.pagecounter.ui.theme.CursorBg
 import com.example.pagecounter.ui.theme.CursorBorder
+import com.example.pagecounter.ui.theme.CursorError
 import com.example.pagecounter.ui.theme.CursorSuccess
 import com.example.pagecounter.ui.theme.CursorSurface
 import com.example.pagecounter.ui.theme.CursorText
@@ -79,11 +80,35 @@ import com.example.pagecounter.ui.theme.PageCounterTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.opencv.android.OpenCVLoader
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import androidx.exifinterface.media.ExifInterface
 
 private const val TAG = "PageCounter"
 private const val VIEWFINDER_RATIO = 2.5f
+private const val MAX_PROCESSING_DIM = 1920
+
+/** 错误码，便于用户反馈与日志排查 */
+object CaptureError {
+    const val NONE = ""
+    const val CAPTURE = "E01"      // 拍摄失败
+    const val OPENCV = "E02"       // OpenCV 未加载
+    const val DECODE = "E03"       // 图像解码失败
+    const val PROCESS = "E04"      // 识别处理异常
+    const val OOM = "E05"          // 内存不足
+    const val UNKNOWN = "E99"      // 未知错误
+
+    fun message(code: String): String = when (code) {
+        CAPTURE -> "E01: 拍摄失败"
+        OPENCV -> "E02: OpenCV 未加载"
+        DECODE -> "E03: 图像解码失败"
+        PROCESS -> "E04: 识别处理异常"
+        OOM -> "E05: 内存不足"
+        UNKNOWN -> "E99: 未知错误"
+        else -> code
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -128,9 +153,10 @@ fun PageCounterApp() {
 
 @Composable
 fun MainScreen() {
-    // ── state ────────────────────────────────────────────────────────────
+    val context = LocalContext.current
     var pageCount by remember { mutableIntStateOf(0) }
     var isProcessing by remember { mutableStateOf(false) }
+    var lastError by remember { mutableStateOf<String?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     val executor = remember { Executors.newSingleThreadExecutor() }
     val scope = rememberCoroutineScope()
@@ -197,9 +223,11 @@ fun MainScreen() {
             onClick = {
                 val cap = imageCapture ?: return@Button
                 isProcessing = true
+                lastError = null
                 val params = ProcessingParams(mode, sensitivity, cannyLow, cannyHigh)
-                captureAndCount(cap, executor, params, scope) { count ->
+                captureAndCount(context, cap, executor, params, scope) { count, errorCode ->
                     pageCount = count
+                    lastError = errorCode?.let { CaptureError.message(it) }
                     isProcessing = false
                 }
             },
@@ -223,6 +251,16 @@ fun MainScreen() {
             } else {
                 Text("拍摄并识别", fontSize = 16.sp, fontWeight = FontWeight.Medium)
             }
+        }
+
+        if (lastError != null) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = lastError!!,
+                color = CursorError,
+                fontSize = 13.sp,
+                modifier = Modifier.fillMaxWidth()
+            )
         }
 
         Spacer(Modifier.height(24.dp))
@@ -428,53 +466,69 @@ fun PermissionDenied(onRequest: () -> Unit) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Capture → process → result
+// Capture → process → result（文件式拍照保证 JPEG，避免 YUV 导致闪退）
 // ═══════════════════════════════════════════════════════════════════════════
 
 private fun captureAndCount(
+    context: android.content.Context,
     imageCapture: ImageCapture,
     executor: ExecutorService,
     params: ProcessingParams,
     scope: kotlinx.coroutines.CoroutineScope,
-    onResult: (Int) -> Unit
+    onResult: (Int, String?) -> Unit
 ) {
+    val photoFile = File(context.cacheDir, "pagecounter_capture_${System.currentTimeMillis()}.jpg")
+    val outputOptions = ImageCapture.OutputFileOptions.Builder(photoFile).build()
+
     imageCapture.takePicture(
+        outputOptions,
         executor,
-        object : ImageCapture.OnImageCapturedCallback() {
-            override fun onCaptureSuccess(image: ImageProxy) {
+        object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                var errorCode: String? = null
                 val count = try {
-                    val raw = imageProxyToBitmap(image)
-                    if (raw != null) {
-                        val cropped = cropToViewfinder(raw, VIEWFINDER_RATIO)
-                        PageCounterProcessor.countPages(cropped, params)
-                    } else 0
-                } catch (e: Exception) {
-                    Log.e(TAG, "Processing failed", e)
+                    if (!OpenCVLoader.initDebug()) {
+                        errorCode = CaptureError.OPENCV
+                        Log.e(TAG, "OpenCV not loaded")
+                        0
+                    } else {
+                        val bitmap = decodeCapturedFile(photoFile)
+                        if (bitmap == null) {
+                            errorCode = CaptureError.DECODE
+                            0
+                        } else {
+                            val cropped = cropToViewfinder(bitmap, VIEWFINDER_RATIO)
+                            PageCounterProcessor.countPages(cropped, params)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Processing failed", t)
+                    errorCode = when (t) {
+                        is OutOfMemoryError -> CaptureError.OOM
+                        is UnsatisfiedLinkError -> CaptureError.OPENCV
+                        else -> CaptureError.PROCESS
+                    }
                     0
                 } finally {
-                    image.close()
+                    try { if (photoFile.exists()) photoFile.delete() } catch (_: Throwable) {}
                 }
-                scope.launch(Dispatchers.Main) { onResult(count) }
+                scope.launch(Dispatchers.Main) { onResult(count, errorCode) }
             }
 
             override fun onError(exc: ImageCaptureException) {
                 Log.e(TAG, "Capture failed: ${exc.message}", exc)
-                scope.launch(Dispatchers.Main) { onResult(0) }
+                try { if (photoFile.exists()) photoFile.delete() } catch (_: Throwable) {}
+                scope.launch(Dispatchers.Main) { onResult(0, CaptureError.CAPTURE) }
             }
         }
     )
 }
 
-private const val MAX_PROCESSING_DIM = 1920
-
-private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+/** 从保存的 JPEG 文件解码并应用 EXIF 旋转，带降采样防止 OOM */
+private fun decodeCapturedFile(file: File): Bitmap? {
     return try {
-        val buf = image.planes[0].buffer
-        val bytes = ByteArray(buf.remaining())
-        buf.get(bytes)
-
         val probe = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, probe)
+        BitmapFactory.decodeFile(file.absolutePath, probe)
         if (probe.outWidth <= 0 || probe.outHeight <= 0) return null
 
         var sample = 1
@@ -483,14 +537,24 @@ private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
         ) sample *= 2
 
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
 
-        val deg = image.imageInfo.rotationDegrees
+        val exif = ExifInterface(file.absolutePath)
+        val orientation = exif.getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+        val deg = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270
+            else -> 0
+        }
         if (deg == 0) return bmp
         val m = Matrix().apply { postRotate(deg.toFloat()) }
         Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-    } catch (e: Exception) {
-        Log.e(TAG, "imageProxyToBitmap failed", e)
+    } catch (t: Throwable) {
+        Log.e(TAG, "decodeCapturedFile failed", t)
         null
     }
 }
@@ -549,9 +613,18 @@ fun CameraPreview(
 
                 try {
                     provider.unbindAll()
-                    provider.bindToLifecycle(
+                    val camera = provider.bindToLifecycle(
                         lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture
                     )
+                    // 拍摄区域中心对焦（不支持的设备会静默忽略，避免报错）
+                    try {
+                        val factory = pv.meteringPointFactory
+                        val centerPoint = factory.createPoint(0.5f, 0.5f)
+                        val request = FocusMeteringRequest.Builder(centerPoint).build()
+                        camera.cameraControl.startFocusAndMetering(request)
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Center focus not supported or failed", e)
+                    }
                 } catch (e: Exception) {
                     Log.e(TAG, "Camera binding failed", e)
                 }
