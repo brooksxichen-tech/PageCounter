@@ -13,7 +13,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringRequest
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -613,18 +612,9 @@ fun CameraPreview(
 
                 try {
                     provider.unbindAll()
-                    val camera = provider.bindToLifecycle(
+                    provider.bindToLifecycle(
                         lifecycle, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture
                     )
-                    // 拍摄区域中心对焦（不支持的设备会静默忽略，避免报错）
-                    try {
-                        val factory = pv.meteringPointFactory
-                        val centerPoint = factory.createPoint(0.5f, 0.5f)
-                        val request = FocusMeteringRequest.Builder(centerPoint).build()
-                        camera.cameraControl.startFocusAndMetering(request)
-                    } catch (e: Throwable) {
-                        Log.w(TAG, "Center focus not supported or failed", e)
-                    }
                 } catch (e: Exception) {
                     Log.e(TAG, "Camera binding failed", e)
                 }
