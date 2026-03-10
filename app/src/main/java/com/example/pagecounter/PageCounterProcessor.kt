@@ -16,7 +16,7 @@ enum class RecognitionMode(val label: String, val hint: String) {
 }
 
 data class ProcessingParams(
-    val mode: RecognitionMode = RecognitionMode.NEAT_STACK,
+    val mode: RecognitionMode = RecognitionMode.FANNED,
     val sensitivity: Float = 0.5f,
     val cannyLow: Float = 50f,
     val cannyHigh: Float = 150f

@@ -135,7 +135,7 @@ fun MainScreen() {
     val executor = remember { Executors.newSingleThreadExecutor() }
     val scope = rememberCoroutineScope()
 
-    var mode by remember { mutableStateOf(RecognitionMode.NEAT_STACK) }
+    var mode by remember { mutableStateOf(RecognitionMode.FANNED) }
     var sensitivity by remember { mutableFloatStateOf(0.5f) }
     var cannyLow by remember { mutableFloatStateOf(50f) }
     var cannyHigh by remember { mutableFloatStateOf(150f) }
@@ -442,12 +442,18 @@ private fun captureAndCount(
         executor,
         object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
-                val raw = imageProxyToBitmap(image)
-                image.close()
-                val count = if (raw != null) {
-                    val cropped = cropToViewfinder(raw, VIEWFINDER_RATIO)
-                    PageCounterProcessor.countPages(cropped, params)
-                } else 0
+                val count = try {
+                    val raw = imageProxyToBitmap(image)
+                    if (raw != null) {
+                        val cropped = cropToViewfinder(raw, VIEWFINDER_RATIO)
+                        PageCounterProcessor.countPages(cropped, params)
+                    } else 0
+                } catch (e: Exception) {
+                    Log.e(TAG, "Processing failed", e)
+                    0
+                } finally {
+                    image.close()
+                }
                 scope.launch(Dispatchers.Main) { onResult(count) }
             }
 
@@ -459,16 +465,34 @@ private fun captureAndCount(
     )
 }
 
-private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
-    val buf = image.planes[0].buffer
-    val bytes = ByteArray(buf.remaining())
-    buf.get(bytes)
-    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+private const val MAX_PROCESSING_DIM = 1920
 
-    val deg = image.imageInfo.rotationDegrees
-    if (deg == 0) return bmp
-    val m = Matrix().apply { postRotate(deg.toFloat()) }
-    return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
+    return try {
+        val buf = image.planes[0].buffer
+        val bytes = ByteArray(buf.remaining())
+        buf.get(bytes)
+
+        val probe = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, probe)
+        if (probe.outWidth <= 0 || probe.outHeight <= 0) return null
+
+        var sample = 1
+        while (probe.outWidth / sample > MAX_PROCESSING_DIM
+            || probe.outHeight / sample > MAX_PROCESSING_DIM
+        ) sample *= 2
+
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+
+        val deg = image.imageInfo.rotationDegrees
+        if (deg == 0) return bmp
+        val m = Matrix().apply { postRotate(deg.toFloat()) }
+        Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+    } catch (e: Exception) {
+        Log.e(TAG, "imageProxyToBitmap failed", e)
+        null
+    }
 }
 
 /**
@@ -477,12 +501,18 @@ private fun imageProxyToBitmap(image: ImageProxy): Bitmap? {
  */
 private fun cropToViewfinder(src: Bitmap, ratio: Float): Bitmap {
     val srcRatio = src.width.toFloat() / src.height
-    return if (srcRatio > ratio) {
-        val w = (src.height * ratio).toInt()
-        Bitmap.createBitmap(src, (src.width - w) / 2, 0, w, src.height)
-    } else {
-        val h = (src.width / ratio).toInt()
-        Bitmap.createBitmap(src, 0, (src.height - h) / 2, src.width, h)
+    return try {
+        if (srcRatio > ratio) {
+            val w = (src.height * ratio).toInt().coerceIn(1, src.width)
+            val x = ((src.width - w) / 2).coerceAtLeast(0)
+            Bitmap.createBitmap(src, x, 0, w, src.height)
+        } else {
+            val h = (src.width / ratio).toInt().coerceIn(1, src.height)
+            val y = ((src.height - h) / 2).coerceAtLeast(0)
+            Bitmap.createBitmap(src, 0, y, src.width, h)
+        }
+    } catch (e: Exception) {
+        src
     }
 }
 
@@ -510,8 +540,10 @@ fun CameraPreview(
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(pv.surfaceProvider)
                 }
+                @Suppress("DEPRECATION")
                 val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setTargetResolution(android.util.Size(1920, 1080))
                     .build()
                 onImageCaptureReady(capture)
 
