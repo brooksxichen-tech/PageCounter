@@ -551,7 +551,9 @@ private fun decodeCapturedFile(file: File): Bitmap? {
         }
         if (deg == 0) return bmp
         val m = Matrix().apply { postRotate(deg.toFloat()) }
-        Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated != bmp) bmp.recycle()
+        rotated
     } catch (t: Throwable) {
         Log.e(TAG, "decodeCapturedFile failed", t)
         null
@@ -589,7 +591,6 @@ fun CameraPreview(
     modifier: Modifier = Modifier,
     onImageCaptureReady: (ImageCapture) -> Unit
 ) {
-    val ctx = LocalContext.current
     val lifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current
 
     AndroidView(
